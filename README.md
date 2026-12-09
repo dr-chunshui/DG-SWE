@@ -72,6 +72,28 @@ python dam_break.py -h                 # 全部参数
 
 ---
 
+## 二维算例：Fennema-Chaudhry 部分溃坝
+
+`dam_break_2d.py` 把同一套 DG 方法推广到二维，复现论文
+Fennema & Chaudhry (1990) 的部分溃坝基准：200 m × 200 m 平底无摩擦渠道，
+厚 10 m 的坝位于 x ∈ [90, 100]，在 y ∈ [30, 105] 处开 75 m 宽的非对称
+溃口，上游水深 10 m、下游 5 m，四周固壁反射，结果取 t = 7.1 s。
+
+![二维部分溃坝结果](dam_break_2d.png)
+
+- **方法**：四边形单元张量积 LGL 节点 DG；单元界面用法向 HLL 通量；
+  坝体占据的单元不演化，其表面按反射固壁处理；二维勒让德矩限制器 +
+  节点值钳制 + Jameson 型人工粘性（κ=0.5，论文式 27-30 的半离散形式）+
+  湿/干守恒修正。SSPRK3 时间推进，二维默认 CFL=0.5。
+- **用法**：`python dam_break_2d.py`（默认 80×80 单元）；`-n 200` 可算
+  1 m 网格（约 26 分钟）。注意：单元宽度必须能整除 90、100、30、105，
+  否则程序拒绝运行。
+- **结果**（上图，80×80，t=7.1 s）：与论文 Fig. 5 定性吻合——溃口扇形
+  涌波、角部降水凹坑、坝后回流涡、上游反射稀疏波。总水量机器精度守恒。
+- **运行时间参考**：40×40 约 17 s，80×80 约 68 s（CFL 0.5）。
+
+---
+
 ## English
 
 `dam_break.py` is a single-file solver for the 1-D shallow water equations
@@ -153,3 +175,31 @@ mass-conservation check, and plots the comparison (`-o` sets the file name).
   P+1. For the dam break the limiter reduces this to 1st order at the
   discontinuities (expected TVD behaviour); to see the higher orders run a
   smooth-initial-data case with `--no-limiter`.
+
+---
+
+## 2-D case: Fennema-Chaudhry partial dam break
+
+`dam_break_2d.py` extends the same DG method to two dimensions and
+reproduces the partial dam break benchmark of Fennema & Chaudhry (1990):
+a 200 m × 200 m flat, frictionless channel; a 10-m-thick dam at
+x ∈ [90, 100]; a 75-m-wide asymmetric breach at y ∈ [30, 105]; depths
+10 m upstream and 5 m downstream; reflective walls all around; results
+at t = 7.1 s.
+
+![2-D partial dam break result](dam_break_2d.png)
+
+- **Method**: tensor-product LGL nodal DG on quadrilateral cells; normal
+  HLL fluxes at interfaces; cells occupied by the dam are frozen and their
+  faces act as reflective walls; 2-D Legendre moment limiter + nodal
+  clamping + Jameson artificial viscosity (κ=0.5, semi-discrete form of
+  the paper's eqs. 27-30) + conservative wet/dry correction. SSPRK3 time
+  integration, default CFL 0.5 in 2-D.
+- **Usage**: `python dam_break_2d.py` (default 80×80 elements); `-n 200`
+  runs the 1-m grid (about 26 minutes). Note: the cell width must divide
+  90, 100, 30 and 105, otherwise the program refuses to run.
+- **Results** (figure above, 80×80, t=7.1 s): qualitatively matching
+  Fig. 5 of the paper — fan-shaped flood wave through the breach, corner
+  depressions, recirculation eddies behind the dam segments, reflected
+  rarefaction upstream. Total water mass conserved to machine precision.
+- **Runtime reference**: 40×40 about 17 s, 80×80 about 68 s (CFL 0.5).

@@ -365,22 +365,6 @@ def plot(U, solid, cx, cy, d, t, outfile):
     fig.suptitle("Fennema-Chaudhry (1990) partial dam break, 200 m x 200 m")
     fig.tight_layout()
     fig.savefig(outfile, dpi=150)
-
-    # 三维透视图（45 度方位角），模仿论文 Fig. 4-6 的水面透视图
-    fig2 = plt.figure(figsize=(11, 8))
-    ax3 = fig2.add_subplot(projection="3d")
-    Xg, Yg = np.meshgrid(cx, cy)
-    surf = ax3.plot_surface(Xg, Yg, mean_h.T, cmap="YlGnBu",
-                            rcount=60, ccount=60, linewidth=0.3,
-                            edgecolor=(0.3, 0.4, 0.5, 0.4))
-    ax3.view_init(elev=32, azim=-45)
-    ax3.set_xlabel("x [m]"); ax3.set_ylabel("y [m]"); ax3.set_zlabel("h [m]")
-    ax3.set_zlim(4.0, 11.0)
-    ax3.set_box_aspect((1, 1, 0.35))
-    ax3.set_title(f"water surface, t = {t:g} s (45° view)")
-    fig2.tight_layout()
-    name, ext = outfile.rsplit(".", 1)
-    fig2.savefig(name + "_3d." + ext, dpi=150)
     plt.show()
 
 
