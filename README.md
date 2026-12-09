@@ -1,5 +1,5 @@
-# DG-SWE：一维不连续伽辽金浅水方程求解器
-# DG-SWE: Discontinuous Galerkin Solver for the 1-D Shallow Water Equations
+# DG-SWE：一维/二维不连续伽辽金浅水方程求解器
+# DG-SWE: Discontinuous Galerkin Solver for the 1-D & 2-D Shallow Water Equations
 
 [中文](#中文) | [English](#english)
 
