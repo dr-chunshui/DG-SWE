@@ -237,13 +237,50 @@ def fix_drying(U, solid, wq, floor):
         U[..., 2] *= sc[..., None, None]
 
 
-def solve(U, dx, dy, Dw, w, cfl, t_end, limiter, solid, U_solid):
-    """SSPRK3 主循环；每阶段后过限制器与湿/干修正，坝体单元重置为静止状态."""
+# ------------------------------------------------------------------ 人工粘性
+def artificial_viscosity(U, solid, wq, kappa, dt, dx, dy, amax):
+    """Jameson 型人工粘性（论文 §Artificial Viscosity 的半离散等价形式）.
+
+    基于单元均值的二阶差分耗散：传感器 nu = |h_{i+1}-2h_i+h_{i-1}| /
+    (|h_{i+1}|+2|h_i|+|h_{i-1}|) 在光滑区接近 0、仅在间断附近非零，因此
+    光滑区的解几乎不受影响，只在涌波和角部欠冲处提供耗散。每步增量按
+    kappa * 局部CFL * 跨面差值 缩放（构造性稳定），跨面伸缩求和为零，
+    全局水量严格守恒；与坝体相邻的面不加。"""
+    Nx, Ny = solid.shape
+    M = (U * wq[None, None, :, :, None]).sum(axis=(2, 3)) / wq.sum()   # 单元均值
+    D = np.zeros_like(M)
+    for axis in (0, 1):                      # x、y 两个方向分别做
+        d = dx if axis == 0 else dy
+        cfl_local = amax * dt / d            # 该方向的局部 CFL 数
+        if axis == 0:
+            num = np.abs(M[2:] - 2 * M[1:-1] + M[:-2]).max(axis=2)
+            den = (np.abs(M[2:]) + 2 * np.abs(M[1:-1]) + np.abs(M[:-2])).max(axis=2) + 1e-12
+            nu = np.zeros((Nx, Ny)); nu[1:-1] = num / den
+            ef = np.zeros((Nx - 1, Ny)); sl = np.zeros((Nx - 1, Ny), dtype=bool)
+            sl[:] = solid[:-1] | solid[1:]
+            ef[:] = kappa * cfl_local * np.maximum(nu[:-1], nu[1:]); ef[sl] = 0.0
+            inc = ef[..., None] * (M[1:] - M[:-1])
+            D[:-1] += inc; D[1:] -= inc
+        else:
+            num = np.abs(M[:, 2:] - 2 * M[:, 1:-1] + M[:, :-2]).max(axis=2)
+            den = (np.abs(M[:, 2:]) + 2 * np.abs(M[:, 1:-1]) + np.abs(M[:, :-2])).max(axis=2) + 1e-12
+            nu = np.zeros((Nx, Ny)); nu[:, 1:-1] = num / den
+            ef = np.zeros((Nx, Ny - 1)); sl = np.zeros((Nx, Ny - 1), dtype=bool)
+            sl[:] = solid[:, :-1] | solid[:, 1:]
+            ef[:] = kappa * cfl_local * np.maximum(nu[:, :-1], nu[:, 1:]); ef[sl] = 0.0
+            inc = ef[..., None] * (M[:, 1:] - M[:, :-1])
+            D[:, :-1] += inc; D[:, 1:] -= inc
+    U += D[:, :, None, None, :]              # 同一增量加到单元所有节点（均值平移）
+
+
+def solve(U, dx, dy, Dw, w, cfl, t_end, limiter, solid, U_solid, kappa):
+    """SSPRK3 主循环；每阶段后过限制器与湿/干修正，每步末施加人工粘性."""
     P = w.size - 1
     wq = w[:, None] * w[None, :]
     t, steps = 0.0, 0
     while t < t_end:
-        dt = min(cfl * min(dx, dy) / ((P + 1) ** 2 * max_speed(U)), t_end - t)
+        a = max_speed(U)
+        dt = min(cfl * min(dx, dy) / ((P + 1) ** 2 * a), t_end - t)
         k1 = rhs(U, Dw, w, dx, dy, solid)
         U1 = limiter(U + dt * k1); U1[solid] = U_solid[solid]
         fix_drying(U1, solid, wq, H_FLOOR)
@@ -252,6 +289,7 @@ def solve(U, dx, dy, Dw, w, cfl, t_end, limiter, solid, U_solid):
         fix_drying(U2, solid, wq, H_FLOOR)
         k3 = rhs(U2, Dw, w, dx, dy, solid)
         U = limiter(U + dt / 6.0 * (k1 + k2 + 4.0 * k3)); U[solid] = U_solid[solid]
+        artificial_viscosity(U, solid, wq, kappa, dt, dx, dy, a)
         fix_drying(U, solid, wq, H_FLOOR)
         if not np.all(np.isfinite(U)):
             raise RuntimeError("解发散了：请减小 --cfl 或降低阶数")
@@ -304,6 +342,22 @@ def plot(U, cx, cy, d, t, outfile):
     fig.suptitle("Fennema-Chaudhry (1990) partial dam break, 200 m x 200 m")
     fig.tight_layout()
     fig.savefig(outfile, dpi=150)
+
+    # 三维透视图（45 度方位角），模仿论文 Fig. 4-6 的水面透视图
+    fig2 = plt.figure(figsize=(11, 8))
+    ax3 = fig2.add_subplot(projection="3d")
+    Xg, Yg = np.meshgrid(cx, cy)
+    surf = ax3.plot_surface(Xg, Yg, mean_h.T, cmap="YlGnBu",
+                            rcount=60, ccount=60, linewidth=0.3,
+                            edgecolor=(0.3, 0.4, 0.5, 0.4))
+    ax3.view_init(elev=32, azim=-45)
+    ax3.set_xlabel("x [m]"); ax3.set_ylabel("y [m]"); ax3.set_zlabel("h [m]")
+    ax3.set_zlim(4.0, 11.0)
+    ax3.set_box_aspect((1, 1, 0.35))
+    ax3.set_title(f"water surface, t = {t:g} s (45° view)")
+    fig2.tight_layout()
+    name, ext = outfile.rsplit(".", 1)
+    fig2.savefig(name + "_3d." + ext, dpi=150)
     plt.show()
 
 
@@ -317,6 +371,8 @@ def main():
     ap.add_argument("-o", "--output", default="dam_break_2d.png", help="输出图片文件名")
     ap.add_argument("--no-limiter", action="store_false", dest="limiter",
                     help="关闭限制器（纯 DG，强间断处会振荡甚至失稳）")
+    ap.add_argument("--kappa", type=float, default=0.25,
+                    help="人工粘性系数（论文取 0.25；设 0 关闭）")
     args = ap.parse_args()
 
     U0, U_solid, solid, xi, w, Dw, d, cx, cy = make_initial(args.length, args.elements, args.order)
@@ -330,9 +386,10 @@ def main():
     mass0 = (Jw[None, None] * U0[..., 0] * fluid[:, :, None, None]).sum()
     print(f"部分溃坝：t = {args.t_end} s，{args.elements}x{args.elements} 单元，P = {args.order}，"
           f"CFL = {args.cfl}，限制器：{'开' if args.limiter else '关'}")
-    U, steps = solve(U0, d, d, Dw, w, args.cfl, args.t_end, limiter, solid, U_solid)
+    U, steps = solve(U0, d, d, Dw, w, args.cfl, args.t_end, limiter, solid, U_solid, args.kappa)
     mass = (Jw[None, None] * U[..., 0] * fluid[:, :, None, None]).sum()
-    print(f"  时间步数 = {steps}，水深范围 = [{U[..., 0][fluid].min():.4f}, {U[..., 0][fluid].max():.4f}] m")
+    print(f"  时间步数 = {steps}，水深范围 = [{U[..., 0][fluid].min():.4f}, {U[..., 0][fluid].max():.4f}] m，"
+          f"人工粘性 kappa = {args.kappa:g}")
     print(f"  总水量（流体区）的相对变化：{(mass - mass0) / mass0:.2e}")
     plot(U, cx, cy, d, args.t_end, args.output)
 
