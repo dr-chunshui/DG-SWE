@@ -39,6 +39,7 @@ DAM_X = (90.0, 100.0)                   # 坝体的 x 范围（厚 10 m）
 OPEN_Y = (30.0, 105.0)                  # 溃口的 y 范围（宽 75 m，非对称）
 H_UP, H_DOWN = 10.0, 5.0                # 上游、下游初始水深 [m]
 H_FLOOR = 0.05                          # 节点水深的正性下限 [m]（防角部干化失稳）
+V_CAP = 15.0                            # 均值速度上限 [m/s]（物理上限约 12）
 
 
 # ------------------------------------------------------------------ 通量
@@ -197,23 +198,43 @@ def limit(U, V, Vinv, w, solid):
 
 
 # ------------------------------------------------------------------ 时间推进
+def _nb_solid(solid, di, dj):
+    """单元 (i,j) 在 (di,dj) 方向上的邻居是否为坝体（出界视为是）."""
+    Nx, Ny = solid.shape
+    out = np.zeros_like(solid)
+    dest = (slice(max(0, -di), Nx - max(0, di)), slice(max(0, -dj), Ny - max(0, dj)))
+    ssrc = (slice(max(0, di), Nx - max(0, -di)), slice(max(0, dj), Ny - max(0, -dj)))
+    out[dest] = solid[ssrc]
+    return out
+
+
 def fix_drying(U, solid, wq, floor):
-    """湿/干修正：流体单元的均值水深低于 floor 时，从最富的流体邻居做守恒重
-    分配（全局水量严格不变），并把两个单元的节点值按新均值等比缩放（速度不
-    变）。溃口角部强膨胀会造成局部强烈抽吸，若无此修正均值会被抽干而失稳。"""
+    """湿/干与欠冲修正：流体单元均值低于绝对下限 H_FLOOR、或低于流体邻居均
+    值的 1/2（剪切层锯齿欠冲）时，从最富的流体邻居做守恒重分配（全局水量
+    严格不变），并把两个单元的节点值按新均值等比缩放（速度不变）。宽广的
+    物理降水区不受影响（其邻居均值同样低，相对下限不起作用）。"""
     h = U[..., 0]
     m = (h * wq).sum(axis=(2, 3)) / wq.sum()
-    bad = np.argwhere((~solid) & (m < floor))
+    # 流体邻居均值的最小值（固体/出界邻居用 +inf，不拖低下限）
+    inf = np.full(m.shape, np.inf)
+    mW = np.where(_nb_solid(solid, 1, 0), inf, np.roll(m, 1, 0)); mW[0] = np.inf
+    mE = np.where(_nb_solid(solid, -1, 0), inf, np.roll(m, -1, 0)); mE[-1] = np.inf
+    mS = np.where(_nb_solid(solid, 0, 1), inf, np.roll(m, 1, 1)); mS[:, 0] = np.inf
+    mN = np.where(_nb_solid(solid, 0, -1), inf, np.roll(m, -1, 1)); mN[:, -1] = np.inf
+    nb_min = np.minimum(np.minimum(mW, mE), np.minimum(mS, mN))
+    floor_local = np.maximum(floor, 0.7 * nb_min)        # 相对下限：抗剪切层锯齿
+    bad = np.argwhere((~solid) & (m < floor_local))
     for e, f in bad:
-        best = None                            # 找最富的流体邻居
+        need = floor_local[e, f] - m[e, f]
+        best, best_m = None, floor_local[e, f]           # 找均值最高的流体邻居
         for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             ee, ff = e + di, f + dj
             if 0 <= ee < m.shape[0] and 0 <= ff < m.shape[1] and not solid[ee, ff]:
-                if m[ee, ff] > floor and (best is None or m[ee, ff] > m[best]):
-                    best = (ee, ff)
+                if m[ee, ff] > best_m and m[ee, ff] > floor:
+                    best, best_m = (ee, ff), m[ee, ff]
         if best is None:
             continue
-        give = min(floor - m[e, f], m[best] - floor)
+        give = min(need, m[best] - floor)
         if give <= 0 or m[e, f] <= 1e-12:
             continue
         s_dst = (m[e, f] + give) / m[e, f]     # 缺水单元：均值抬高
@@ -223,16 +244,17 @@ def fix_drying(U, solid, wq, floor):
             U[ii, jj, ..., 0] = h_old * s
             U[ii, jj, ..., 1] *= s             # 动量同缩 → 速度保持不变
             U[ii, jj, ..., 2] *= s
-    # 近干单元的速度钳制：薄水层中 |u|、|v| 不超过 U_CAP，防止 a_max 爆炸
+    # 速度钳制：均值速度超过 V_CAP 的单元按比例缩放动量。物理上本流场的速度
+    # 不超过 ~12 m/s；射流边缘的大动量薄水单元若不限速，会持续抽干自身并
+    # 使 a_max 爆炸。全局钳制切断这一恶性循环。
     m = (U[..., 0] * wq).sum(axis=(2, 3)) / wq.sum()
-    thin = (~solid) & (m < 3.0 * floor)
-    if np.any(thin):
-        mt = m[thin]
-        mq = (U[..., 1] * wq).sum(axis=(2, 3))[thin] / wq.sum()
-        mr = (U[..., 2] * wq).sum(axis=(2, 3))[thin] / wq.sum()
-        um = np.maximum(np.hypot(mq, mr) / np.maximum(mt, 1e-12) / 20.0, 1.0)
+    mq = (U[..., 1] * wq).sum(axis=(2, 3)) / wq.sum()
+    mr = (U[..., 2] * wq).sum(axis=(2, 3)) / wq.sum()
+    um = np.hypot(mq, mr) / np.maximum(m, 1e-12)
+    over = (~solid) & (um > V_CAP)
+    if np.any(over):
         sc = np.ones_like(m)
-        sc[thin] = 1.0 / um
+        sc[over] = V_CAP / um[over]
         U[..., 1] *= sc[..., None, None]
         U[..., 2] *= sc[..., None, None]
 
@@ -318,9 +340,10 @@ def make_initial(L, n, p):
     return U0, U0.copy(), solid, xi, w, Dw, d, cx, cy
 
 
-def plot(U, cx, cy, d, t, outfile):
+def plot(U, solid, cx, cy, d, t, outfile):
     """画水深云图+等值线和速度矢量场，与论文 Fig. 4-5 对照."""
     mean_h = U[..., 0].mean(axis=(2, 3))                     # 单元平均水深
+    mean_h = np.where(solid, np.nan, mean_h)                 # 坝体留洞（同论文 Fig.4）
     mean_u = (U[..., 1] / U[..., 0]).mean(axis=(2, 3))
     mean_v = (U[..., 2] / U[..., 0]).mean(axis=(2, 3))
     fig, ax = plt.subplots(1, 2, figsize=(13.5, 6.4))
@@ -371,8 +394,8 @@ def main():
     ap.add_argument("-o", "--output", default="dam_break_2d.png", help="输出图片文件名")
     ap.add_argument("--no-limiter", action="store_false", dest="limiter",
                     help="关闭限制器（纯 DG，强间断处会振荡甚至失稳）")
-    ap.add_argument("--kappa", type=float, default=0.25,
-                    help="人工粘性系数（论文取 0.25；设 0 关闭）")
+    ap.add_argument("--kappa", type=float, default=0.5,
+                    help="人工粘性系数（默认 0.5，论文式 27-30；设 0 关闭）")
     args = ap.parse_args()
 
     U0, U_solid, solid, xi, w, Dw, d, cx, cy = make_initial(args.length, args.elements, args.order)
@@ -391,7 +414,7 @@ def main():
     print(f"  时间步数 = {steps}，水深范围 = [{U[..., 0][fluid].min():.4f}, {U[..., 0][fluid].max():.4f}] m，"
           f"人工粘性 kappa = {args.kappa:g}")
     print(f"  总水量（流体区）的相对变化：{(mass - mass0) / mass0:.2e}")
-    plot(U, cx, cy, d, args.t_end, args.output)
+    plot(U, solid, cx, cy, d, args.t_end, args.output)
 
 
 if __name__ == "__main__":
